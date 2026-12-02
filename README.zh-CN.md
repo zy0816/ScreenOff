@@ -220,6 +220,38 @@ App 把它放在恢复链的最后一级，并且只在**内建屏已经从枚�
 合盖的时候内建屏还在（只是 `asleep`），那种情况下把机器唤醒是帮倒忙。
 另外加了 30 秒冷却，免得每秒一次的看护把机器反复弄睡再唤醒。
 
+### 睡眠中拔线：判据不能看 `asleep`
+
+上面那条「合盖时内建屏还在、只是 asleep」的判断，1.8.1 及更早写成：
+
+```swift
+if let builtin, builtin.isAsleep { return }
+```
+
+这是把「合盖」当成了「用户不想看屏幕」的唯一来源。但**系统睡眠期间所有屏幕都是 asleep**，
+于是这条路径被整个短路：
+
+1. 内建屏关着，外置屏在用，让系统睡眠
+2. **在睡眠中**拔掉外置屏
+3. 唤醒机器
+
+这时 `isStranded` 每秒都是真（所有屏 asleep，`isLit` 全假），看护每秒都在喊「没有真屏亮着」，
+但 `emergencyRestoreBuiltin()` 一进门就被 `builtin.isAsleep` 挡回来 —— `forceEnable()` 和
+最后真正管用的 `sleepWakeDisplays()` 一次都没跑。结果就是醒来后一直黑屏，只能合盖再开盖。
+
+修法是**别再问显示器状态，直接问电源管理和合盖传感器**：
+
+- 合盖 → `IOPMrootDomain` 的 `AppleClamshellState`
+- 睡眠 → `NSWorkspace.willSleepNotification` / `didWakeNotification`
+
+```swift
+if Lid.isClosed || PowerState.isAsleep { return }
+```
+
+然后显式监听唤醒：`didWake` 之后立刻检查一次，并且**允许这一次绕过 30 秒冷却**直接放
+`sleepWakeDisplays()` —— 睡眠中拔线的场景里，醒来那一刻就是唯一有用的窗口，而睡眠期间的
+所有尝试本来就都是空转。
+
 ### 一个隐蔽的坑：`CGDisplayIsActive` 会对失效的 ID 撒谎
 
 这一招刚接进 App 时并不生效——脚本里跑得好好的，App 里却从来不执行。原因是判断成功

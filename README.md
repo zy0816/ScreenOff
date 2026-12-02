@@ -240,6 +240,41 @@ actually vanished from the enumeration — with the lid closed it is still there
 `asleep`, and waking the machine then would be actively unhelpful. A 30 second cooldown keeps
 the once-per-second watchdog from putting the machine to sleep over and over.
 
+### Unplugging while asleep: don't gate on `asleep`
+
+That "with the lid closed it is still there, merely asleep" test read, in 1.8.1 and earlier:
+
+```swift
+if let builtin, builtin.isAsleep { return }
+```
+
+That treats the closed lid as the only reason a display is ever asleep. But **during system
+sleep every display is asleep**, so the whole path short-circuits:
+
+1. Turn the built-in display off, use the external one
+2. Put the machine to sleep
+3. **While it is asleep**, unplug the external display
+4. Wake it
+
+`isStranded` is now true every second (everything is asleep, `isLit` is false everywhere) and
+the watchdog keeps announcing "no real display is lit" — but `emergencyRestoreBuiltin()` returns
+at the first line, so neither `forceEnable()` nor the `sleepWakeDisplays()` that actually works
+ever runs. The machine wakes up black and stays black until you close and reopen the lid.
+
+The fix is to stop inferring this from display state and ask power management instead:
+
+- lid → `AppleClamshellState` on `IOPMrootDomain`
+- sleep → `NSWorkspace.willSleepNotification` / `didWakeNotification`
+
+```swift
+if Lid.isClosed || PowerState.isAsleep { return }
+```
+
+Then listen for the wake explicitly: check once right after `didWake`, and let **that one call
+bypass the 30 second cooldown** so it can run `sleepWakeDisplays()` immediately — for the
+unplug-while-asleep case the moment of waking is the only useful window, and every attempt made
+during sleep was idle anyway.
+
 ### A subtle trap: `CGDisplayIsActive` lies about invalid IDs
 
 Wiring this into the app did not work at first — it ran fine as a script but the app never

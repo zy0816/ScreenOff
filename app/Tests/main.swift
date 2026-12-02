@@ -86,6 +86,18 @@ check("对不存在的 ID，waitForActive(want:true) 必须为假",
 check("不存在的 ID 不会混进枚举",
       !DisplayController().displays.contains { $0.id == bogus })
 
+print("== 睡眠/合盖判据")
+check("开着盖时 Lid.isClosed 为假", !Lid.isClosed)
+// 睡眠期间所有屏都是 asleep、isLit 全假，看护看到的 isStranded 全是假警报。
+// 这时绝不能去跑恢复（尤其那 6 秒的睡眠→唤醒），必须立刻返回。
+PowerState.setAsleep(true)
+let tAsleep = Date()
+DisplayController().emergencyRestoreBuiltin()
+let asleepElapsed = Date().timeIntervalSince(tAsleep)
+PowerState.setAsleep(false)
+check("系统睡眠时恢复立即返回（\(String(format: "%.3f", asleepElapsed))s，需 < 0.05s）",
+      asleepElapsed < 0.05)
+
 // Dry runs must never call emergencyRestoreBuiltin: the recovery helper
 // can submit CGS display transactions even when the built-in panel is lit.
 if dryRun {
