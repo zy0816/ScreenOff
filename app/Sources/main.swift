@@ -142,8 +142,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self, name: NSApplication.didChangeScreenParametersNotification, object: nil
         )
         NSWorkspace.shared.notificationCenter.removeObserver(
+            self, name: NSWorkspace.willSleepNotification, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.removeObserver(
+            self, name: NSWorkspace.didWakeNotification, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.removeObserver(
             self, name: NSWorkspace.willPowerOffNotification, object: nil
         )
+    }
+
+    /// 系统要睡了：先记下来。睡着的整个期间所有屏都是 asleep，
+    /// 看护心跳看到的 isStranded 全是假警报，不能据此去跑恢复。
+    @objc private func systemWillSleep(_ notification: Notification) {
+        PowerState.setAsleep(true)
+        Diag.log("系统即将睡眠")
+    }
+
+    /// 系统醒来了：这是「睡眠中拔线」唯一能救回来的时刻。
+    ///
+    /// 睡眠期间内建屏和外置屏都是 asleep，isLit 全假，看护每秒都在喊 stranded
+    /// 却什么也不敢做（做了就是把机器弄醒）。真正该做的恢复只有这一次：
+    /// 醒来之后立刻检查一遍，并且允许这一枪直接放 sleepWakeDisplays()，
+    /// 不受 30 秒冷却限制 —— 睡眠前的最后一次尝试和这次不是一回事。
+    @objc private func systemDidWake(_ notification: Notification) {
+        PowerState.setAsleep(false)
+        Diag.log("系统已唤醒")
+        watchQueue.async { [weak self] in
+            guard let self, !DisplayLifecycle.isStopping else { return }
+            // 刚醒来时拓扑还在重排，先等状态落定一点点（但不能等太久：
+            // 恢复窗口极窄）。0.3 秒足够 WindowServer 把 display 列表更新完。
+            Thread.sleep(forTimeInterval: 0.3)
+            guard !DisplayLifecycle.isStopping else { return }
+            self.restoreIfStranded(forced: true)
+            Thread.sleep(forTimeInterval: 1.0)
+            guard !DisplayLifecycle.isStopping else { return }
+            self.restoreIfStranded()
+        }
     }
 
     @objc private func systemWillPowerOff(_ notification: Notification) {
@@ -183,6 +218,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(systemWillPowerOff(_:)),
             name: NSWorkspace.willPowerOffNotification, object: nil
+        )
+        // 睡眠/唤醒必须自己盯着：睡眠期间所有屏都是 asleep，看护看到的
+        // isStranded 全是假警报；真正要恢复的是醒来那一刻。
+        // 注意这两个通知发在 NSWorkspace 的通知中心上，不是 NotificationCenter.default。
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(systemWillSleep(_:)),
+            name: NSWorkspace.willSleepNotification, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(systemDidWake(_:)),
+            name: NSWorkspace.didWakeNotification, object: nil
         )
 
         // 挡住 App Nap：屏幕全部消失后，系统很可能把这个后台 App 节流甚至挂起，
@@ -599,7 +645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// 可以在任意队列调用——只有刷新图标会回到主线程。
-    private func restoreIfStranded() {
+    private func restoreIfStranded(forced: Bool = false) {
         guard !DisplayLifecycle.isStopping else { return }
         guard Prefs.autoRestore else { return }
         guard controller.isStranded else {
@@ -607,8 +653,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             controller.rememberDisplays()
             return
         }
-        Diag.snapshot("!! 没有真屏亮着，开始恢复", controller)
-        controller.emergencyRestoreBuiltin()
+        // 系统还在睡、或者用户合着盖：这不是黑屏故障，去恢复就是把机器弄醒。
+        // 睡眠中拔线的场景由 systemDidWake 兜住 —— 那一刻 PowerState 已经是 false，
+        // 但合盖这种情况即便「刚唤醒」也不该动手（合盖唤醒本来就是用户按了键/开了盖）。
+        guard !Lid.isClosed, forced || !PowerState.isAsleep else { return }
+        Diag.snapshot(forced ? "!! 唤醒后没有真屏亮着，开始恢复" : "!! 没有真屏亮着，开始恢复", controller)
+        controller.emergencyRestoreBuiltin(forced: forced)
         Diag.snapshot("恢复之后", controller)
         DispatchQueue.main.async { [weak self] in self?.updateStatusIcon() }
     }

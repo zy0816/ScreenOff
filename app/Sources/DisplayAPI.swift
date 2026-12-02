@@ -7,6 +7,7 @@
 //
 
 import AppKit
+import IOKit
 
 // Shared, lock-protected lifecycle state for AppKit and the watchdog thread.
 // Stop sending display configurations and artificial wake events after shutdown begins.
@@ -23,6 +24,47 @@ enum DisplayLifecycle {
     static func stop() {
         lock.lock()
         stopped = true
+        lock.unlock()
+    }
+}
+
+/// 合盖状态。睡眠/合盖时屏幕全是 asleep，光看显示器状态分不清
+/// 「用户合上盖子故意不看」和「睡眠中拔了线需要恢复」，得问 IOPMrootDomain。
+enum Lid {
+    /// 合盖时为 true。读不到就返回 false —— 宁可多恢复一次，
+    /// 也不要因为读不到而在真黑屏时什么都不做。
+    static var isClosed: Bool {
+        let service = IOServiceGetMatchingService(
+            kIOMainPortDefault, IOServiceMatching("IOPMrootDomain")
+        )
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
+        guard let prop = IORegistryEntryCreateCFProperty(
+            service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0
+        ) else { return false }
+        let value = prop.takeRetainedValue()
+        // 这个属性是 CFBoolean，别用 as? Bool 桥接：CFBoolean 不是 NSNumber，
+        // 桥接失败会被静默当成 false，于是合盖永远判断不出来。
+        guard CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return CFBooleanGetValue((value as! CFBoolean))
+    }
+}
+
+/// 系统是否处于睡眠。睡眠期间所有屏都 asleep，看护心跳不该动手 ——
+/// 那会把用户刚睡下的机器唤醒。睡眠中拔线要等真正唤醒之后再补一次。
+enum PowerState {
+    private static let lock = NSLock()
+    private static var asleep = false
+
+    static var isAsleep: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return asleep
+    }
+
+    static func setAsleep(_ value: Bool) {
+        lock.lock()
+        asleep = value
         lock.unlock()
     }
 }
@@ -432,10 +474,21 @@ final class DisplayController {
     ///   1. 内建屏还在枚举里 —— 正常路径
     ///   2. 用记住的 ID 单独点亮
     ///   3. 批量点亮所有 ID（实测唯一在无物理屏状态下有效的办法）
-    func emergencyRestoreBuiltin() {
+    /// - Parameter forced: 由「系统刚唤醒」触发时为 true，绕过睡眠→唤醒的冷却期。
+    ///
+    ///   睡眠中拔线这个场景里，App 整个睡眠期间都在空转（所有屏都是 asleep），
+    ///   真正需要恢复的时刻就是唤醒那一刻，那一次必须立刻允许 sleepWakeDisplays()。
+    func emergencyRestoreBuiltin(forced: Bool = false) {
         guard !DisplayLifecycle.isStopping else { return }
-        // 合盖不是故障：内建屏还在枚举里，只是 asleep。这时候去唤醒机器是帮倒忙。
-        if let builtin, builtin.isAsleep { return }
+        // 合盖不是故障：用户合上盖子就是不想看屏幕，这时候去唤醒机器是帮倒忙。
+        //
+        // 旧版判据是 `builtin.isAsleep`，但睡眠期间内建屏也是 asleep —— 于是
+        // 「睡眠中拔掉外置屏」这条路径上，isStranded 每秒都在报警，而恢复链
+        // 一进门就被挡回来，forceEnable 和最后的 sleepWakeDisplays() 一次都没跑，
+        // 醒来之后只能靠合盖再开盖救回来。
+        //
+        // 合盖要问电源管理，不能用显示器状态推断：睡眠时所有屏都是 asleep。
+        if Lid.isClosed || PowerState.isAsleep { return }
 
         // 恢复是个极窄的窗口：拔线之后 display ID 很快就会失效，赶上了 enable 就管用，
         // 赶不上做什么都没用。所以第一步必须零延迟——先把 enable 发出去，
@@ -467,7 +520,7 @@ final class DisplayController {
         // 最后一招：用睡眠→唤醒绕开已经失效的 ID。
         // 这是唯一验证过能从那个状态里出来的办法。
         guard !DisplayLifecycle.isStopping else { return }
-        if canSleepWakeNow {
+        if forced || canSleepWakeNow {
             lastSleepWake = Date()
             api.sleepWakeDisplays()
         }
